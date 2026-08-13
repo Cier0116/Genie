@@ -1,0 +1,39 @@
+This package contains a simplified large-value path for the non-LSM-rewrite GC design.
+
+Main changes:
+1. Replaced (segment, slot) roots + redirects_ with stable logical root_id + root_index_.
+   - LSM/value refs now store a stable root_id.
+   - GC updates only root_index_; it no longer maintains an extra redirects_ hash map.
+2. Removed one large memcpy layer on the write fast path.
+   - Large values are appended directly into segment_buffer via AppendValueSegmentRecord().
+   - The old temporary per-record std::string is gone.
+3. Added value-log metadata recovery at DB open.
+   - Existing .vlog files are scanned/rebuilt into in-memory segment metadata and root_index_.
+   - This makes separated-value reads work after reopen.
+4. Reduced hot-path bookkeeping.
+   - Dropped per-slot value_lens metadata.
+   - Added reserve() for segment_buffer/new_offsets/new_roots during Write().
+
+Files changed:
+- db/dbformat.h
+- db/write_batch_internal.h
+- db/write_batch.cc
+- db/db_impl.h
+- db/db_impl.cc
+
+Build validation done in this environment:
+- Core source syntax checked successfully for db/write_batch.cc and db/db_impl.cc.
+- Full CPU-only library build succeeded with:
+    cmake -DLEVELDB_USE_CUDA=OFF -DLEVELDB_BUILD_TESTS=OFF -DLEVELDB_BUILD_BENCHMARKS=OFF -DCMAKE_BUILD_TYPE=Release ..
+    cmake --build . -j4
+
+Notes:
+- This keeps your "GC does not rewrite the LSM tree" direction.
+- It does not try to make this design identical to WiscKey's offset-in-LSM fast path.
+- The current open-time vlog recovery rebuilds location metadata, but it does not reconstruct historical live/dead state for old values already dropped before restart.
+- Runtime smoke test passed in this environment (CPU-only build):
+  Put(256KB) -> CompactRange(nullptr, nullptr) -> close -> reopen -> Get == original value.
+
+Important limitation kept from the current project baseline:
+- The current write path still does not append the WriteBatch to the WAL in DBImpl::Write().
+  So a value that only exists in memtable and has not been flushed/compacted is still not crash-durable.
